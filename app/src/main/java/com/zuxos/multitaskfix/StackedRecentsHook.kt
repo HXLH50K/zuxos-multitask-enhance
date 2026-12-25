@@ -31,7 +31,10 @@ internal object StackedRecentsHook {
         var wasActive: Boolean = false
         var drawingOrderActive: Boolean = false
         var suppressStackDuringGridTransition: Boolean = false
-        var gestureInProgress: Boolean = false
+        var lastLayout: MiuiStackLayout? = null
+        var lastPrimaryScroll: Float = 0f
+        var lastEffectiveBlend: Float = 0f
+        var lastTaskCount: Int = 0
     }
 
     private class CardStackTransform {
@@ -45,38 +48,38 @@ internal object StackedRecentsHook {
         var rightMetaAlpha: Float = 1f
         var shadowElevation: Float = 0f
         var baseElevation: Float = -1f
+        var hasNewer: Boolean = false
+        var childIdx: Int = -1
         var applied: Boolean = false
     }
 
     private val viewControllers = WeakHashMap<ViewGroup, ViewStackController>()
     private val cardTransforms = WeakHashMap<View, CardStackTransform>()
     private val applyingStackAlpha = ThreadLocal.withInitial { false }
+    private val inStackApplyTx = ThreadLocal.withInitial { false }
     private val stackEase = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
     private val clipRect = Rect()
 
     // Resolved reflection handles
     private lateinit var taskViewClass: Class<*>
     private lateinit var recentsViewClass: Class<*>
+    private lateinit var fallbackRecentsViewClass: Class<*>
     private lateinit var pagedViewClass: Class<*>
     private lateinit var mContainerField: Field
     private lateinit var mModeOptionsViewField: Field
     private lateinit var mOverviewStateEnabledField: Field
     private lateinit var mOverviewModeSwitchAnimatingField: Field
     private lateinit var mAnimateOverviewModeFromToggleField: Field
-    private lateinit var mFullscreenProgressField: Field
     private lateinit var mTaskModalnessField: Field
     private lateinit var mIsRtlField: Field
     private lateinit var mPageSpacingField: Field
     private lateinit var mLastComputedTaskSizeField: Field
-    private lateinit var mRunningTaskTileHiddenField: Field
-    private lateinit var mCurrentGestureEndTargetField: Field
     private lateinit var overviewShowHorizontalField: Field
     private lateinit var mDevicePropertiesField: Field
     private lateinit var isLandscapeField: Field
     private lateinit var overviewProfileField: Field
     private lateinit var topMarginPxField: Field
     private lateinit var dismissTranslationXField: Field
-    private lateinit var taskOffsetTranslationXField: Field
     private lateinit var taskResistanceTranslationXField: Field
     private lateinit var splitSelectTranslationXField: Field
     private lateinit var taskTitleField: Field
@@ -87,7 +90,6 @@ internal object StackedRecentsHook {
     private lateinit var showAsGridMethod: Method
     private lateinit var showAsHorizontalMethod: Method
     private lateinit var isSplitSelectionActiveMethod: Method
-    private lateinit var isGestureActiveMethod: Method
     private lateinit var isPageScrollsInitializedMethod: Method
     private lateinit var getScrollForPageMethod: Method
     private lateinit var getNextPageMethod: Method
@@ -107,43 +109,37 @@ internal object StackedRecentsHook {
     private lateinit var taskIsBeingDismissedMethod: Method
     private lateinit var taskGetSnapshotViewsMethod: Method
 
-    private var gestureEndTargetRecents: Any? = null
-
     @Volatile
     private var hooksInitialized = false
 
     fun install(framework: XposedInterface, classLoader: ClassLoader) {
         recentsViewClass = findClass("com.android.quickstep.views.RecentsView", classLoader)
+        fallbackRecentsViewClass = findClass("com.android.quickstep.fallback.FallbackRecentsView", classLoader)
         pagedViewClass = findClass("com.android.launcher3.PagedView", classLoader)
         taskViewClass = findClass("com.android.quickstep.views.TaskView", classLoader)
         val modeOptionsClass = findClass("com.zui.quickstep.views.OverviewModeOptionsView", classLoader)
+        val dismissUtilsClass = findClass("com.android.quickstep.views.RecentsDismissUtils", classLoader)
         val deviceProfileClass = findClass("com.android.launcher3.DeviceProfile", classLoader)
         val devicePropertiesClass = findClass("com.android.launcher3.deviceprofile.DeviceProperties", classLoader)
         val overviewProfileClass = findClass("com.android.launcher3.deviceprofile.OverviewProfile", classLoader)
         val activityContextClass = findClass("com.android.launcher3.views.ActivityContext", classLoader)
         val orientationHandlerClass = findClass("com.android.launcher3.touch.PagedOrientationHandler", classLoader)
-        val gestureEndTargetClass = findClass("com.android.quickstep.GestureState\$GestureEndTarget", classLoader)
-        gestureEndTargetRecents = runCatching { findField(gestureEndTargetClass, "RECENTS").get(null) }.getOrNull()
 
         mContainerField = findField(recentsViewClass, "mContainer")
         mModeOptionsViewField = findField(recentsViewClass, "mModeOptionsView")
         mOverviewStateEnabledField = findField(recentsViewClass, "mOverviewStateEnabled")
         mOverviewModeSwitchAnimatingField = findField(recentsViewClass, "mOverviewModeSwitchAnimating")
         mAnimateOverviewModeFromToggleField = findField(recentsViewClass, "mAnimateOverviewModeFromToggle")
-        mFullscreenProgressField = findField(recentsViewClass, "mFullscreenProgress")
         mTaskModalnessField = findField(recentsViewClass, "mTaskModalness")
         mIsRtlField = findField(recentsViewClass, "mIsRtl")
         mPageSpacingField = findField(recentsViewClass, "mPageSpacing")
         mLastComputedTaskSizeField = findField(recentsViewClass, "mLastComputedTaskSize")
-        mRunningTaskTileHiddenField = findField(recentsViewClass, "mRunningTaskTileHidden")
-        mCurrentGestureEndTargetField = findField(recentsViewClass, "mCurrentGestureEndTarget")
         overviewShowHorizontalField = findField(deviceProfileClass, "overviewShowHorizontal")
         mDevicePropertiesField = findField(deviceProfileClass, "mDeviceProperties")
         isLandscapeField = findField(devicePropertiesClass, "isLandscape")
         overviewProfileField = findField(deviceProfileClass, "overviewProfile")
         topMarginPxField = findField(overviewProfileClass, "overviewTaskThumbnailTopMarginPx")
         dismissTranslationXField = findField(taskViewClass, "dismissTranslationX")
-        taskOffsetTranslationXField = findField(taskViewClass, "taskOffsetTranslationX")
         taskResistanceTranslationXField = findField(taskViewClass, "taskResistanceTranslationX")
         splitSelectTranslationXField = findField(taskViewClass, "splitSelectTranslationX")
         taskTitleField = findField(taskViewClass, "taskTitle")
@@ -154,7 +150,6 @@ internal object StackedRecentsHook {
         showAsGridMethod = findMethod(recentsViewClass, "showAsGrid")
         showAsHorizontalMethod = findMethod(recentsViewClass, "showAsHorizontal")
         isSplitSelectionActiveMethod = findMethod(recentsViewClass, "isSplitSelectionActive")
-        isGestureActiveMethod = findMethod(recentsViewClass, "isGestureActive")
         isPageScrollsInitializedMethod = findMethod(recentsViewClass, "isPageScrollsInitialized")
         getScrollForPageMethod = findMethod(pagedViewClass, "getScrollForPage", Int::class.javaPrimitiveType!!)
         getNextPageMethod = findMethod(pagedViewClass, "getNextPage")
@@ -207,53 +202,57 @@ internal object StackedRecentsHook {
             }
         }
 
-        // 2. Disable Live Tile below Recents in stacked mode so older cards can never paint over the running app.
+        // 2. On stock ZUX LauncherRecentsView only, disable Live Tile below Recents in stacked mode so
+        //    older cards never paint over the running app. FallbackRecentsView already skips Live Tile natively.
         HookUtils.install("RecentsView.shouldSkipLiveTileForExternalDesktop") {
             val skipLiveTile = findMethod(recentsViewClass, "shouldSkipLiveTileForExternalDesktop", taskViewClass)
             framework.intercept(skipLiveTile) { chain ->
                 val rv = chain.thisObject as? ViewGroup
-                if (rv != null && isStackedModeSelected(rv)) {
+                if (rv != null && !fallbackRecentsViewClass.isInstance(rv) && isStackedModeSelected(rv)) {
                     return@intercept true
                 }
                 chain.proceed()
             }
         }
 
-        // 3. Keep cards un-overlapped during upward swipe gesture (while running app is a below-window surface leash),
-        //    then glide them neatly behind the front card once onGestureAnimationEnd switches to screenshot.
-        HookUtils.install("RecentsView gesture start/end hooks") {
-            val groupedTaskInfoClass = findClass("com.android.wm.shell.shared.GroupedTaskInfo", classLoader)
-            val onGestureStart = findMethod(recentsViewClass, "onGestureAnimationStart", groupedTaskInfoClass)
-            framework.intercept(onGestureStart) { chain ->
-                val rv = chain.thisObject as? ViewGroup
-                if (rv != null && isStackedModeSelected(rv)) {
-                    val c = controllerFor(rv)
-                    c.gestureInProgress = true
-                    c.blendAnimator?.cancel()
-                    c.blendAnimator = null
-                    c.stackBlend = 0f
-                    if (c.wasActive) {
-                        clearStackOnAllTasks(rv, restorePivots = false)
-                        c.wasActive = false
+        // 3. Smooth dismiss reflow in stacked mode:
+        //    - Include ALL visible deck cards in the first dismiss reflow spring chain (so cards 2 & 3 glide together).
+        //    - Skip ZUXOS's secondary grid-reflow pixel spring (captureGridReflowPositions) which fights nonlinear deck
+        //      coordinates and caused a visible post-dismiss jolt.
+        HookUtils.install("RecentsDismissUtils smooth stack reflow") {
+            val dismissRecentsField = findField(dismissUtilsClass, "recentsView")
+
+            val willBeVisible = findMethod(
+                dismissUtilsClass,
+                "willTaskBeVisibleAfterDismiss",
+                taskViewClass,
+                Int::class.javaPrimitiveType!!
+            )
+            framework.intercept(willBeVisible) { chain ->
+                val utils = chain.thisObject
+                val tv = chain.getArg(0) as? View
+                val rv = utils?.let { dismissRecentsField.get(it) as? ViewGroup }
+                if (rv != null && tv != null && isStackedModeSelected(rv) && !(showAsGridMethod.invoke(rv) as Boolean)) {
+                    val idx = rv.indexOfChild(tv)
+                    if (idx >= 0) {
+                        val nextPage = getNextPageMethod.invoke(rv) as Int
+                        val diff = idx - nextPage
+                        if (diff >= -MiuiStackLayout.VISIBLE_NEWER && diff <= MiuiStackLayout.VISIBLE_BEHIND + 1) {
+                            return@intercept true
+                        }
                     }
                 }
                 chain.proceed()
             }
 
-            val onGestureEnd = findMethod(recentsViewClass, "onGestureAnimationEnd")
-            framework.intercept(onGestureEnd) { chain ->
-                val rv = chain.thisObject as? ViewGroup
-                val endTarget = rv?.let { mCurrentGestureEndTargetField.get(it) }
-                val result = chain.proceed()
-                if (rv != null) {
-                    val c = controllerFor(rv)
-                    c.gestureInProgress = false
-                    if (isStackedModeSelected(rv) && endTarget == gestureEndTargetRecents) {
-                        updateAllTaskPivots(rv)
-                        animateStackBlend(rv, c, 1f, durationMs = 260L)
-                    }
+            val captureGridReflow = findMethod(dismissUtilsClass, "captureGridReflowPositions", taskViewClass)
+            framework.intercept(captureGridReflow) { chain ->
+                val utils = chain.thisObject
+                val rv = utils?.let { dismissRecentsField.get(it) as? ViewGroup }
+                if (rv != null && isStackedModeSelected(rv) && !(showAsGridMethod.invoke(rv) as Boolean)) {
+                    return@intercept emptyMap<View, Any>()
                 }
-                result
+                chain.proceed()
             }
         }
 
@@ -428,14 +427,25 @@ internal object StackedRecentsHook {
             }
         }
 
-        // 11. TaskView hooks: compose stack translationX, scale, centered pivot, alpha, and reset preservation.
+        // 11. TaskView hooks: recompute card deck pose synchronously inside applyTranslationX so
+        //     dismiss reflow springs never show a 1-frame stale-offset jolt.
         HookUtils.install("TaskView transform hooks") {
             framework.intercept(taskApplyTranslationXMethod) { chain ->
                 val result = chain.proceed()
                 val view = chain.thisObject as? View ?: return@intercept result
                 val state = cardTransforms[view]
-                if (state != null && state.offsetX != 0f) {
-                    view.translationX = view.translationX + state.offsetX
+                if (state != null && state.applied) {
+                    if (inStackApplyTx.get() != true) {
+                        val parent = taskGetRecentsViewMethod.invoke(view) as? ViewGroup
+                        val ctrl = parent?.let { viewControllers[it] }
+                        val layout = ctrl?.lastLayout
+                        if (parent != null && ctrl != null && layout != null && ctrl.lastEffectiveBlend > 0.001f) {
+                            syncSingleCardFromCurrentTranslation(parent, ctrl, layout, view, state)
+                        }
+                    }
+                    if (state.offsetX != 0f) {
+                        view.translationX = view.translationX + state.offsetX
+                    }
                 }
                 result
             }
@@ -469,7 +479,7 @@ internal object StackedRecentsHook {
                 val state = cardTransforms[view]
                 if (state != null && state.applied) {
                     view.translationZ = state.translationZ
-                    taskApplyTranslationXMethod.invoke(view)
+                    invokeApplyTranslationXInternal(view)
                     taskApplyScaleMethod.invoke(view)
                     taskSetColorTintMethod.invoke(view, state.dimTint, Color.BLACK)
                 }
@@ -500,20 +510,17 @@ internal object StackedRecentsHook {
         controller.blendAnimator = null
         controller.suppressStackDuringGridTransition = false
         val stacked = OverviewModeStore.isStacked(mode)
-        val gestureNow = controller.gestureInProgress ||
-            (isGestureActiveMethod.invoke(recentsView) as Boolean) ||
-            mRunningTaskTileHiddenField.getBoolean(recentsView)
-        val targetBlend = if (stacked && !gestureNow) 1f else 0f
+        val targetBlend = if (stacked) 1f else 0f
         controller.stackBlend = targetBlend
         if (targetBlend == 0f && controller.wasActive) {
             clearStackOnAllTasks(recentsView, restorePivots = !stacked)
-            setStackDrawingOrder(recentsView, controller, stacked)
+            setStackDrawingOrder(recentsView, controller, false)
             controller.wasActive = false
         } else if (targetBlend > 0f) {
             setStackDrawingOrder(recentsView, controller, true)
             updateAllTaskPivots(recentsView)
         } else {
-            setStackDrawingOrder(recentsView, controller, stacked)
+            setStackDrawingOrder(recentsView, controller, false)
         }
         val modeOptionsView = mModeOptionsViewField.get(recentsView) as? TextView
         if (modeOptionsView != null) {
@@ -566,14 +573,13 @@ internal object StackedRecentsHook {
             // Single-Row (0) -> Stacked (2)
             newMode == OverviewModeStore.MODE_STACKED -> {
                 controller.suppressStackDuringGridTransition = false
-                controller.gestureInProgress = false
                 if (showAsGridMethod.invoke(recentsView) as Boolean) {
                     resetOverviewModeMethod.invoke(recentsView, true)
                 }
                 setStackDrawingOrder(recentsView, controller, true)
                 updateAllTaskPivots(recentsView)
                 if (overviewEnabled) {
-                    animateStackBlend(recentsView, controller, 1f, durationMs = 320L)
+                    animateStackBlend(recentsView, controller, 1f, durationMs = 300L)
                 } else {
                     controller.stackBlend = 1f
                     applyStackLayout(recentsView)
@@ -677,31 +683,31 @@ internal object StackedRecentsHook {
         val showAsHorizontal = showAsHorizontalMethod.invoke(recentsView) as Boolean
         val splitActive = isSplitSelectionActiveMethod.invoke(recentsView) as Boolean
         val modeSwitchAnimating = mOverviewModeSwitchAnimatingField.getBoolean(recentsView)
-        val gestureNow = controller.gestureInProgress ||
-            (isGestureActiveMethod.invoke(recentsView) as Boolean) ||
-            mRunningTaskTileHiddenField.getBoolean(recentsView)
         val stackedSelected = OverviewModeStore.isStacked(OverviewModeStore.current(recentsView.context))
 
         val animRunning = controller.blendAnimator?.isRunning == true
         if (!animRunning) {
-            val desired = if (stackedSelected && !gestureNow) 1f else 0f
+            val desired = if (stackedSelected) 1f else 0f
             if (controller.stackBlend != desired) {
                 controller.stackBlend = desired
             }
         }
 
-        val fullscreenProgress = mFullscreenProgressField.getFloat(recentsView).coerceIn(0f, 1f)
         val modalness = mTaskModalnessField.getFloat(recentsView).coerceIn(0f, 1f)
 
+        // Because focusEdge == naturalFocusEdge (identity transform at depth=0), we keep stackBlend
+        // active from frame 1 of swipe-up entry (no single-row -> stack stutter!).
         val effectiveBlend = if (
-            showAsGrid || !showAsHorizontal || splitActive || modeSwitchAnimating || gestureNow
+            showAsGrid || !showAsHorizontal || splitActive || modeSwitchAnimating
         ) {
             0f
         } else {
-            controller.stackBlend * (1f - fullscreenProgress) * (1f - modalness)
+            controller.stackBlend * (1f - modalness)
         }
 
         if (effectiveBlend <= 0.001f) {
+            controller.lastLayout = null
+            controller.lastEffectiveBlend = 0f
             if (controller.wasActive) {
                 clearStackOnAllTasks(recentsView, restorePivots = !stackedSelected || showAsGrid)
                 controller.wasActive = false
@@ -755,6 +761,11 @@ internal object StackedRecentsHook {
         val layerStepZ = 5f * density
         val targetShadowPx = 4f * density
 
+        controller.lastLayout = layout
+        controller.lastPrimaryScroll = primaryScroll
+        controller.lastEffectiveBlend = effectiveBlend
+        controller.lastTaskCount = taskCount
+
         setStackDrawingOrder(recentsView, controller, true)
         if (recentsView.clipChildren) recentsView.clipChildren = false
         if (recentsView.clipToPadding) recentsView.clipToPadding = false
@@ -774,14 +785,14 @@ internal object StackedRecentsHook {
 
             val pageScroll = (getScrollForPageMethod.invoke(recentsView, childIdx) as Int).toFloat()
             val dismissTx = dismissTranslationXField.getFloat(child)
-            val taskOffsetTx = taskOffsetTranslationXField.getFloat(child)
             val resistanceTx = taskResistanceTranslationXField.getFloat(child)
             val splitTx = splitSelectTranslationXField.getFloat(child)
             val persistentTx = (taskGetPersistentTranslationXMethod.invoke(child) as Float)
 
-            // Exact MiuiHome / HgStackLayout natural strip offset: includes dismiss reflow & gesture offsets.
+            // Exclude taskOffsetTranslationX from depth so ADJACENT_PAGE_HORIZONTAL_OFFSET smoothly
+            // slides the entire deck in/out from offscreen during swipe-up entry instead of clamping at edge2.
             val stripOffset = (pageScroll - primaryScroll) +
-                dismissTx + taskOffsetTx + resistanceTx + splitTx + persistentTx
+                dismissTx + resistanceTx + splitTx + persistentTx
             val depth = layout.depth(stripOffset)
 
             val newOffsetX = layout.translationX(depth) * effectiveBlend
@@ -817,11 +828,13 @@ internal object StackedRecentsHook {
             state.headerClipPx = newHeaderClipPx
             state.rightMetaAlpha = effectiveBlend
             state.shadowElevation = newShadow
+            state.hasNewer = hasNewer
+            state.childIdx = childIdx
             state.applied = true
 
             // Strictly enforce each card's immutable Z layer every frame against any external overwrite.
             if (abs(child.translationZ - newZ) > 0.01f) child.translationZ = newZ
-            if (offsetChanged) taskApplyTranslationXMethod.invoke(child)
+            if (offsetChanged) invokeApplyTranslationXInternal(child)
             if (scaleChanged) taskApplyScaleMethod.invoke(child)
             if (dimChanged) taskSetColorTintMethod.invoke(child, newDim, Color.BLACK)
             if (alphaChanged) applyAlphaMultiplier(child, state)
@@ -833,6 +846,70 @@ internal object StackedRecentsHook {
                 hasNewer = true
             }
             taskIdx++
+        }
+    }
+
+    /**
+     * Synchronously updates a single card's deck offset/scale/dim/header whenever a dismiss spring
+     * mutates dismissTranslationX between layout frames, preventing 1-frame stale-offset jolt.
+     */
+    private fun syncSingleCardFromCurrentTranslation(
+        recentsView: ViewGroup,
+        controller: ViewStackController,
+        layout: MiuiStackLayout,
+        child: View,
+        state: CardStackTransform
+    ) {
+        if (!(isPageScrollsInitializedMethod.invoke(recentsView) as Boolean)) return
+        val childIdx = recentsView.indexOfChild(child)
+        if (childIdx < 0) return
+
+        val blend = controller.lastEffectiveBlend
+        val orientationHandler = getPagedOrientationHandlerMethod.invoke(recentsView) ?: return
+        val primaryScroll = (getPrimaryScrollMethod.invoke(orientationHandler, recentsView) as Int).toFloat()
+        val pageScroll = (getScrollForPageMethod.invoke(recentsView, childIdx) as Int).toFloat()
+        val dismissTx = dismissTranslationXField.getFloat(child)
+        val resistanceTx = taskResistanceTranslationXField.getFloat(child)
+        val splitTx = splitSelectTranslationXField.getFloat(child)
+        val persistentTx = (taskGetPersistentTranslationXMethod.invoke(child) as Float)
+
+        val stripOffset = (pageScroll - primaryScroll) +
+            dismissTx + resistanceTx + splitTx + persistentTx
+        val depth = layout.depth(stripOffset)
+
+        val newOffsetX = layout.translationX(depth) * blend
+        val newScale = 1f + (layout.scale(depth) - 1f) * blend
+        val newDim = layout.dim(depth) * blend
+        val newAlphaMult = 1f + (layout.cardAlpha(depth) - 1f) * blend
+        val newHeaderClipPx = if (state.hasNewer && blend > 0.25f) {
+            layout.headerStripPx(depth).toInt()
+        } else {
+            Int.MAX_VALUE
+        }
+
+        val scaleChanged = abs(newScale - state.scale) > 0.0005f
+        val dimChanged = abs(newDim - state.dimTint) > 0.005f
+        val alphaChanged = abs(newAlphaMult - state.alphaMultiplier) > 0.005f
+
+        state.offsetX = newOffsetX
+        state.scale = newScale
+        state.dimTint = newDim
+        state.alphaMultiplier = newAlphaMult
+        state.headerClipPx = newHeaderClipPx
+
+        if (scaleChanged) taskApplyScaleMethod.invoke(child)
+        if (dimChanged) taskSetColorTintMethod.invoke(child, newDim, Color.BLACK)
+        if (alphaChanged) applyAlphaMultiplier(child, state)
+        applyHeaderClip(child, newHeaderClipPx, blend, recentsView.resources.displayMetrics.density)
+    }
+
+    private fun invokeApplyTranslationXInternal(child: View) {
+        val prev = inStackApplyTx.get() == true
+        inStackApplyTx.set(true)
+        try {
+            taskApplyTranslationXMethod.invoke(child)
+        } finally {
+            inStackApplyTx.set(prev)
         }
     }
 
@@ -855,7 +932,7 @@ internal object StackedRecentsHook {
             state.applied = false
 
             child.translationZ = 0f
-            taskApplyTranslationXMethod.invoke(child)
+            invokeApplyTranslationXInternal(child)
             taskApplyScaleMethod.invoke(child)
             taskSetColorTintMethod.invoke(child, 0f, Color.BLACK)
             applyAlphaMultiplier(child, state)

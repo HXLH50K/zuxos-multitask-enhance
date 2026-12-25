@@ -31,25 +31,21 @@ internal class MiuiStackLayout(
         val naturalFocusEdge = if (windowWidth > 0f) naturalEdgePx / windowWidth else 0f
         val cardRatio = if (windowWidth > 0f) cardWidth / windowWidth else 0.6f
 
-        if (taskCount <= 1) {
-            focusEdge = naturalFocusEdge
-        } else {
-            val shift = if (isLandscape) 0.045f else 0.055f
-            val minRightMargin = if (isLandscape) 0.14f else 0.10f
-            focusEdge = minOf(naturalFocusEdge + shift, (1f - cardRatio - minRightMargin).coerceAtLeast(naturalFocusEdge))
-        }
+        // Keep the focused card strictly anchored at ZUXOS's natural task position so
+        // swipe-up entry and tap-to-launch transitions align pixel-for-pixel with zero shift.
+        focusEdge = naturalFocusEdge
 
-        // One page newer peeks from the right edge on top of the focused card (MIUI style).
-        newerEdge = focusEdge + cardRatio * if (isLandscape) 0.86f else 0.78f
-        offEdge = 1.04f
+        // One page newer peeks cleanly from the right edge on top of the focused card (MIUI style).
+        newerEdge = focusEdge + cardRatio * if (isLandscape) 0.88f else 0.80f
+        offEdge = 1.05f
 
         // Older cards tuck cleanly behind the focused card on the older side (left in LTR).
-        // Match MiuiHome DECK_DEPTH = 2: 2 clean peeking cards behind focus, deeper cards rest tucked cleanly behind card 2.
-        val peek1 = if (isLandscape) 0.135f else 0.165f
-        val peek2 = if (isLandscape) 0.060f else 0.065f
+        // Match MiuiHome DECK_DEPTH = 2: 2 clean peeking cards behind focus, deeper cards tucked cleanly behind card 2.
+        val peek1 = if (isLandscape) 0.130f else 0.145f
+        val peek2 = if (isLandscape) 0.058f else 0.058f
 
-        val minEdge1 = if (isLandscape) 0.09f else 0.055f
-        val minEdge2 = if (isLandscape) 0.04f else 0.015f
+        val minEdge1 = if (isLandscape) 0.085f else 0.050f
+        val minEdge2 = if (isLandscape) 0.035f else 0.012f
 
         olderEdge1 = (focusEdge - peek1).coerceAtLeast(minEdge1).coerceAtMost(focusEdge)
         olderEdge2 = (olderEdge1 - peek2).coerceAtLeast(minEdge2).coerceAtMost(olderEdge1)
