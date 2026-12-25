@@ -37,6 +37,7 @@ internal object StackedRecentsHook {
     private class CardStackTransform {
         var offsetX: Float = 0f
         var scale: Float = 1f
+        var translationZ: Float = 0f
         var dimTint: Float = 0f
         var alphaMultiplier: Float = 1f
         var baseAlpha: Float = 1f
@@ -396,7 +397,38 @@ internal object StackedRecentsHook {
             }
         }
 
-        // 10. TaskView hooks: compose stack translationX, scale, centered pivot, alpha, and reset preservation.
+        // 10. Lock TaskView Z-order in stacked mode: prevent TaskViewDismissTouchController.onDragStart
+        //     from overwriting translationZ with 0.1f so cards never change Z layer when pressed/dragged.
+        HookUtils.install("TaskViewDismissTouchController.onDragStart") {
+            val dismissControllerClass = findClass(
+                "com.android.launcher3.uioverrides.touchcontrollers.TaskViewDismissTouchController",
+                classLoader
+            )
+            val onDragStart = findMethod(
+                dismissControllerClass,
+                "onDragStart",
+                Boolean::class.javaPrimitiveType!!,
+                Float::class.javaPrimitiveType!!
+            )
+            val recentsViewField = findField(dismissControllerClass, "recentsView")
+            val taskBeingDraggedField = findField(dismissControllerClass, "taskBeingDragged")
+            framework.intercept(onDragStart) { chain ->
+                val result = chain.proceed()
+                val ctrl = chain.thisObject ?: return@intercept result
+                val rv = recentsViewField.get(ctrl) as? ViewGroup ?: return@intercept result
+                val c = viewControllers[rv]
+                if (c != null && c.drawingOrderActive) {
+                    val tv = taskBeingDraggedField.get(ctrl) as? View
+                    val lockedZ = tv?.let { cardTransforms[it]?.takeIf { st -> st.applied }?.translationZ } ?: 0f
+                    if (tv != null && abs(tv.translationZ - lockedZ) > 0.01f) {
+                        tv.translationZ = lockedZ
+                    }
+                }
+                result
+            }
+        }
+
+        // 11. TaskView hooks: compose stack translationX, scale, centered pivot, alpha, and reset preservation.
         HookUtils.install("TaskView transform hooks") {
             framework.intercept(taskApplyTranslationXMethod) { chain ->
                 val result = chain.proceed()
@@ -436,6 +468,7 @@ internal object StackedRecentsHook {
                 val view = chain.thisObject as? View ?: return@intercept result
                 val state = cardTransforms[view]
                 if (state != null && state.applied) {
+                    view.translationZ = state.translationZ
                     taskApplyTranslationXMethod.invoke(view)
                     taskApplyScaleMethod.invoke(view)
                     taskSetColorTintMethod.invoke(view, state.dimTint, Color.BLACK)
@@ -717,7 +750,10 @@ internal object StackedRecentsHook {
         val orientationHandler = getPagedOrientationHandlerMethod.invoke(recentsView) ?: return
         val primaryScroll = (getPrimaryScrollMethod.invoke(orientationHandler, recentsView) as Int).toFloat()
         val density = recentsView.resources.displayMetrics.density
-        val targetShadowPx = 10f * density
+        // Layer step (5dp) > snapshot shadow elevation (4dp), so an upper card's icon/title
+        // always sits strictly above a lower card's elevated snapshot — zero cross-layer bleed.
+        val layerStepZ = 5f * density
+        val targetShadowPx = 4f * density
 
         setStackDrawingOrder(recentsView, controller, true)
         if (recentsView.clipChildren) recentsView.clipChildren = false
@@ -726,6 +762,7 @@ internal object StackedRecentsHook {
         val wasActiveBefore = controller.wasActive
         controller.wasActive = true
 
+        var taskIdx = 0
         var hasNewer = false
         for (childIdx in 0 until recentsView.childCount) {
             val child = recentsView.getChildAt(childIdx) ?: continue
@@ -749,6 +786,7 @@ internal object StackedRecentsHook {
 
             val newOffsetX = layout.translationX(depth) * effectiveBlend
             val newScale = 1f + (layout.scale(depth) - 1f) * effectiveBlend
+            val newZ = (taskCount - 1 - taskIdx).coerceAtLeast(0) * layerStepZ * effectiveBlend
             val newDim = layout.dim(depth) * effectiveBlend
             val newAlphaMult = 1f + (layout.cardAlpha(depth) - 1f) * effectiveBlend
             val newShadow = targetShadowPx * effectiveBlend
@@ -769,12 +807,11 @@ internal object StackedRecentsHook {
             val scaleChanged = abs(newScale - state.scale) > 0.0005f || !state.applied
             val dimChanged = abs(newDim - state.dimTint) > 0.005f || !state.applied
             val alphaChanged = abs(newAlphaMult - state.alphaMultiplier) > 0.005f || !state.applied
-            val clipChanged = abs(newHeaderClipPx - state.headerClipPx) > 1 ||
-                abs(effectiveBlend - state.rightMetaAlpha) > 0.01f || !state.applied
             val shadowChanged = abs(newShadow - state.shadowElevation) > 0.1f || !state.applied
 
             state.offsetX = newOffsetX
             state.scale = newScale
+            state.translationZ = newZ
             state.dimTint = newDim
             state.alphaMultiplier = newAlphaMult
             state.headerClipPx = newHeaderClipPx
@@ -782,19 +819,20 @@ internal object StackedRecentsHook {
             state.shadowElevation = newShadow
             state.applied = true
 
-            // Keep TaskView.translationZ untouched (0f at rest, 0.1f set by TaskViewDismissTouchController while dragging)
-            // so getChildDrawingOrder controls rest stacking AND dragged cards naturally float above all siblings.
+            // Strictly enforce each card's immutable Z layer every frame against any external overwrite.
+            if (abs(child.translationZ - newZ) > 0.01f) child.translationZ = newZ
             if (offsetChanged) taskApplyTranslationXMethod.invoke(child)
             if (scaleChanged) taskApplyScaleMethod.invoke(child)
             if (dimChanged) taskSetColorTintMethod.invoke(child, newDim, Color.BLACK)
             if (alphaChanged) applyAlphaMultiplier(child, state)
-            if (clipChanged) applyHeaderClip(child, newHeaderClipPx, effectiveBlend, density)
+            applyHeaderClip(child, newHeaderClipPx, effectiveBlend, density)
             if (shadowChanged) applySnapshotShadow(child, state, newShadow)
 
             val beingDismissed = taskIsBeingDismissedMethod.invoke(child) as Boolean
             if (!beingDismissed) {
                 hasNewer = true
             }
+            taskIdx++
         }
     }
 
@@ -808,6 +846,7 @@ internal object StackedRecentsHook {
 
             state.offsetX = 0f
             state.scale = 1f
+            state.translationZ = 0f
             state.dimTint = 0f
             state.alphaMultiplier = 1f
             state.headerClipPx = Int.MAX_VALUE
@@ -815,6 +854,7 @@ internal object StackedRecentsHook {
             state.shadowElevation = 0f
             state.applied = false
 
+            child.translationZ = 0f
             taskApplyTranslationXMethod.invoke(child)
             taskApplyScaleMethod.invoke(child)
             taskSetColorTintMethod.invoke(child, 0f, Color.BLACK)
