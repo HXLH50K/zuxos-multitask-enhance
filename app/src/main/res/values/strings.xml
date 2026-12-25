@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ZUXOS Multitask Fix</string>
-    <string name="module_description">Fix single-row recents overlap on 3rd-party launchers and add iOS-style stacked recents mode for ZUXOS.</string>
+    <string name="app_name">ZUXOS Multitask Enhance</string>
+    <string name="module_description">Fix single-row recents overlap on 3rd-party launchers and add HyperOS/iOS-style stacked recents for ZUXOS.</string>
 </resources>

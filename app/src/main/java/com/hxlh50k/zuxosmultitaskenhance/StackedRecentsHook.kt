@@ -1,4 +1,4 @@
-package com.zuxos.multitaskfix
+package com.hxlh50k.zuxosmultitaskenhance
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
@@ -11,10 +11,10 @@ import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.animation.PathInterpolator
 import android.widget.TextView
-import com.zuxos.multitaskfix.HookUtils.findClass
-import com.zuxos.multitaskfix.HookUtils.findField
-import com.zuxos.multitaskfix.HookUtils.findMethod
-import com.zuxos.multitaskfix.HookUtils.intercept
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.findClass
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.findField
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.findMethod
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.intercept
 import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Field
 import java.lang.reflect.Method

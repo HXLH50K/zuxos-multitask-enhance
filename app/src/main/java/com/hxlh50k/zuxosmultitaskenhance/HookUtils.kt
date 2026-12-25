@@ -1,4 +1,4 @@
-package com.zuxos.multitaskfix
+package com.hxlh50k.zuxosmultitaskenhance
 
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
@@ -7,7 +7,7 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 
 internal object HookUtils {
-    const val TAG = "ZuxosMultitaskFix"
+    const val TAG = "ZuxosMultitaskEnhance"
 
     fun XposedInterface.intercept(
         executable: Executable,

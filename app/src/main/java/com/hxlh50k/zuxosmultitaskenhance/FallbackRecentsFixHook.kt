@@ -1,4 +1,4 @@
-package com.zuxos.multitaskfix
+package com.hxlh50k.zuxosmultitaskenhance
 
 import android.app.Activity
 import android.content.Context
@@ -6,10 +6,10 @@ import android.os.Bundle
 import android.util.FloatProperty
 import android.view.ViewGroup
 import android.view.animation.LinearInterpolator
-import com.zuxos.multitaskfix.HookUtils.findClass
-import com.zuxos.multitaskfix.HookUtils.findField
-import com.zuxos.multitaskfix.HookUtils.findMethod
-import com.zuxos.multitaskfix.HookUtils.intercept
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.findClass
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.findField
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.findMethod
+import com.hxlh50k.zuxosmultitaskenhance.HookUtils.intercept
 import io.github.libxposed.api.XposedInterface
 
 /**

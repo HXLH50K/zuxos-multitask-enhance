@@ -1,4 +1,4 @@
-package com.zuxos.multitaskfix
+package com.hxlh50k.zuxosmultitaskenhance
 
 import kotlin.math.pow
 

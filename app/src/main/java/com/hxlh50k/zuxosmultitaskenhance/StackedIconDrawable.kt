@@ -1,4 +1,4 @@
-package com.zuxos.multitaskfix
+package com.hxlh50k.zuxosmultitaskenhance
 
 import android.graphics.Canvas
 import android.graphics.Color

@@ -7,15 +7,15 @@ plugins {
 
 val signingPropsFile: File? = sequenceOf(
     System.getenv("SIGNING_CONFIG_PATH")?.takeIf { it.isNotBlank() }?.let { File(it) },
-    File(System.getProperty("user.home"), "OneDrive/keys/zuxos-multitask-fix/signing.properties")
+    File(System.getProperty("user.home"), "OneDrive/keys/zuxos-multitask-enhance/signing.properties")
 ).firstOrNull { it != null && it.isFile }
 
 android {
-    namespace = "com.zuxos.multitaskfix"
+    namespace = "com.hxlh50k.zuxosmultitaskenhance"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.zuxos.multitaskfix"
+        applicationId = "com.hxlh50k.zuxosmultitaskenhance"
         minSdk = 34
         targetSdk = 36
         versionCode = 1

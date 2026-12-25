@@ -1,3 +1,3 @@
--keep class com.zuxos.multitaskfix.XposedEntry { *; }
+-keep class com.hxlh50k.zuxosmultitaskenhance.XposedEntry { *; }
 -keepattributes SourceFile,LineNumberTable
 -dontwarn io.github.libxposed.**

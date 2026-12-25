@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "zuxos-multitask-fix"
+rootProject.name = "zuxos-multitask-enhance"
 include(":app")
