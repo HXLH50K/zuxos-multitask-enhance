@@ -1,5 +1,7 @@
 package com.zuxos.multitaskfix
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Color
@@ -35,6 +37,9 @@ internal object StackedRecentsHook {
         var lastPrimaryScroll: Float = 0f
         var lastEffectiveBlend: Float = 0f
         var lastTaskCount: Int = 0
+        var pendingDismissedView: View? = null
+        var pendingReflowOldDepths: MutableMap<View, Float>? = null
+        var reflowAnimator: ValueAnimator? = null
     }
 
     private class CardStackTransform {
@@ -50,6 +55,9 @@ internal object StackedRecentsHook {
         var baseElevation: Float = -1f
         var hasNewer: Boolean = false
         var childIdx: Int = -1
+        var lastEffectiveDepth: Float = 0f
+        var reflowDepthOffset: Float = 0f
+        var reflowInitialDelta: Float = 0f
         var applied: Boolean = false
     }
 
@@ -248,8 +256,10 @@ internal object StackedRecentsHook {
             val captureGridReflow = findMethod(dismissUtilsClass, "captureGridReflowPositions", taskViewClass)
             framework.intercept(captureGridReflow) { chain ->
                 val utils = chain.thisObject
+                val dismissedTv = chain.getArg(0) as? View
                 val rv = utils?.let { dismissRecentsField.get(it) as? ViewGroup }
                 if (rv != null && isStackedModeSelected(rv) && !(showAsGridMethod.invoke(rv) as Boolean)) {
+                    captureDepthSnapshotForReflow(rv, dismissedTv)
                     return@intercept emptyMap<View, Any>()
                 }
                 chain.proceed()
@@ -773,6 +783,17 @@ internal object StackedRecentsHook {
         val wasActiveBefore = controller.wasActive
         controller.wasActive = true
 
+        // If a card was just removed after captureDepthSnapshotForReflow, compute exact depth deltas
+        // now (same frame before draw) and smoothly animate reflowDepthOffset -> 0 so cards glide
+        // across the deck curve with zero snap and zero jolt.
+        val pendingDepths = controller.pendingReflowOldDepths
+        val dismissedView = controller.pendingDismissedView
+        if (pendingDepths != null && (dismissedView == null || recentsView.indexOfChild(dismissedView) < 0)) {
+            controller.pendingReflowOldDepths = null
+            controller.pendingDismissedView = null
+            startDepthReflowAnimation(recentsView, controller, layout, primaryScroll, pendingDepths)
+        }
+
         var taskIdx = 0
         var hasNewer = false
         for (childIdx in 0 until recentsView.childCount) {
@@ -789,11 +810,17 @@ internal object StackedRecentsHook {
             val splitTx = splitSelectTranslationXField.getFloat(child)
             val persistentTx = (taskGetPersistentTranslationXMethod.invoke(child) as Float)
 
+            val state = transformFor(child)
+            if (!state.applied) {
+                state.baseAlpha = child.alpha
+            }
+
             // Exclude taskOffsetTranslationX from depth so ADJACENT_PAGE_HORIZONTAL_OFFSET smoothly
             // slides the entire deck in/out from offscreen during swipe-up entry instead of clamping at edge2.
             val stripOffset = (pageScroll - primaryScroll) +
                 dismissTx + resistanceTx + splitTx + persistentTx
-            val depth = layout.depth(stripOffset)
+            val depth = layout.depth(stripOffset) + state.reflowDepthOffset
+            state.lastEffectiveDepth = depth
 
             val newOffsetX = layout.translationX(depth) * effectiveBlend
             val newScale = 1f + (layout.scale(depth) - 1f) * effectiveBlend
@@ -807,11 +834,6 @@ internal object StackedRecentsHook {
                 layout.headerStripPx(depth).toInt()
             } else {
                 Int.MAX_VALUE
-            }
-
-            val state = transformFor(child)
-            if (!state.applied) {
-                state.baseAlpha = child.alpha
             }
 
             val offsetChanged = abs(newOffsetX - state.offsetX) > 0.05f || !state.applied
@@ -849,6 +871,100 @@ internal object StackedRecentsHook {
         }
     }
 
+    private fun captureDepthSnapshotForReflow(recentsView: ViewGroup, dismissedTaskView: View?) {
+        val controller = controllerFor(recentsView)
+        val snapshot = HashMap<View, Float>(recentsView.childCount)
+        for (i in 0 until recentsView.childCount) {
+            val child = recentsView.getChildAt(i) ?: continue
+            if (!taskViewClass.isInstance(child) || child === dismissedTaskView) continue
+            val st = cardTransforms[child] ?: continue
+            if (st.applied) {
+                snapshot[child] = st.lastEffectiveDepth
+            }
+        }
+        controller.reflowAnimator?.cancel()
+        controller.reflowAnimator = null
+        controller.pendingDismissedView = dismissedTaskView
+        controller.pendingReflowOldDepths = if (snapshot.isEmpty()) null else snapshot
+    }
+
+    private fun startDepthReflowAnimation(
+        recentsView: ViewGroup,
+        controller: ViewStackController,
+        layout: MiuiStackLayout,
+        primaryScroll: Float,
+        oldDepths: Map<View, Float>
+    ) {
+        controller.reflowAnimator?.cancel()
+        controller.reflowAnimator = null
+
+        val animatedCards = ArrayList<Pair<View, CardStackTransform>>()
+        for (childIdx in 0 until recentsView.childCount) {
+            val child = recentsView.getChildAt(childIdx) ?: continue
+            if (!taskViewClass.isInstance(child)) continue
+            val state = transformFor(child)
+            val oldDepth = oldDepths[child]
+            if (oldDepth == null) {
+                state.reflowDepthOffset = 0f
+                state.reflowInitialDelta = 0f
+                continue
+            }
+            val pageScroll = (getScrollForPageMethod.invoke(recentsView, childIdx) as Int).toFloat()
+            val dismissTx = dismissTranslationXField.getFloat(child)
+            val resistanceTx = taskResistanceTranslationXField.getFloat(child)
+            val splitTx = splitSelectTranslationXField.getFloat(child)
+            val persistentTx = (taskGetPersistentTranslationXMethod.invoke(child) as Float)
+            val stripOffset = (pageScroll - primaryScroll) + dismissTx + resistanceTx + splitTx + persistentTx
+            val newBaseDepth = layout.depth(stripOffset)
+            val delta = oldDepth - newBaseDepth
+            if (abs(delta) > 0.005f) {
+                state.reflowInitialDelta = delta
+                state.reflowDepthOffset = delta
+                animatedCards.add(child to state)
+            } else {
+                state.reflowInitialDelta = 0f
+                state.reflowDepthOffset = 0f
+            }
+        }
+
+        if (animatedCards.isEmpty()) return
+
+        val animator = ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = 320L
+            interpolator = stackEase
+            var cancelled = false
+            addUpdateListener { anim ->
+                val remaining = anim.animatedValue as Float
+                for ((_, st) in animatedCards) {
+                    st.reflowDepthOffset = st.reflowInitialDelta * remaining
+                }
+                applyStackLayout(recentsView)
+                recentsView.invalidate()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (controller.reflowAnimator === animation) {
+                        controller.reflowAnimator = null
+                    }
+                    if (!cancelled) {
+                        for ((_, st) in animatedCards) {
+                            st.reflowDepthOffset = 0f
+                            st.reflowInitialDelta = 0f
+                        }
+                        applyStackLayout(recentsView)
+                        recentsView.invalidate()
+                    }
+                }
+            })
+        }
+        controller.reflowAnimator = animator
+        animator.start()
+    }
+
     /**
      * Synchronously updates a single card's deck offset/scale/dim/header whenever a dismiss spring
      * mutates dismissTranslationX between layout frames, preventing 1-frame stale-offset jolt.
@@ -875,7 +991,8 @@ internal object StackedRecentsHook {
 
         val stripOffset = (pageScroll - primaryScroll) +
             dismissTx + resistanceTx + splitTx + persistentTx
-        val depth = layout.depth(stripOffset)
+        val depth = layout.depth(stripOffset) + state.reflowDepthOffset
+        state.lastEffectiveDepth = depth
 
         val newOffsetX = layout.translationX(depth) * blend
         val newScale = 1f + (layout.scale(depth) - 1f) * blend
@@ -914,6 +1031,12 @@ internal object StackedRecentsHook {
     }
 
     private fun clearStackOnAllTasks(recentsView: ViewGroup, restorePivots: Boolean) {
+        val controller = viewControllers[recentsView]
+        controller?.reflowAnimator?.cancel()
+        controller?.reflowAnimator = null
+        controller?.pendingReflowOldDepths = null
+        controller?.pendingDismissedView = null
+
         val density = recentsView.resources.displayMetrics.density
         for (i in 0 until recentsView.childCount) {
             val child = recentsView.getChildAt(i) ?: continue
@@ -929,6 +1052,8 @@ internal object StackedRecentsHook {
             state.headerClipPx = Int.MAX_VALUE
             state.rightMetaAlpha = 1f
             state.shadowElevation = 0f
+            state.reflowDepthOffset = 0f
+            state.reflowInitialDelta = 0f
             state.applied = false
 
             child.translationZ = 0f
