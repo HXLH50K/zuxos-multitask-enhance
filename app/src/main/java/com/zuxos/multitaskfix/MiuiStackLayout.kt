@@ -86,11 +86,13 @@ internal class MiuiStackLayout(
     }
 
     /**
-     * Delta translationX from the card's natural strip place to its deck place.
+     * Delta translationX from the card's actual natural strip place ([naturalDepth])
+     * to its target deck place ([visualDepth]). Keeping the two separate ensures
+     * depth-space reflow offsets move the card purely along the deck curve.
      */
-    fun translationX(depth: Float): Float {
-        val deckCentre = edge(depth) * windowWidth + scale(depth) * cardWidth * 0.5f
-        val natural = naturalCentre - depth * pageSize
+    fun translationX(naturalDepth: Float, visualDepth: Float = naturalDepth): Float {
+        val deckCentre = edge(visualDepth) * windowWidth + scale(visualDepth) * cardWidth * 0.5f
+        val natural = naturalCentre - naturalDepth * pageSize
         val olderDelta = deckCentre - natural
         return if (olderToLeft) olderDelta else -olderDelta
     }
