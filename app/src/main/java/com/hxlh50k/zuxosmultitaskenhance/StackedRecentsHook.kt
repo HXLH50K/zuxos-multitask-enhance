@@ -9,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.Rect
+import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -92,6 +93,9 @@ internal object StackedRecentsHook {
     // Resolved reflection handles
     private lateinit var taskViewClass: Class<*>
     private lateinit var desktopTaskViewClass: Class<*>
+    private lateinit var taskThumbnailViewClass: Class<*>
+    private lateinit var iconViewClass: Class<*>
+    private lateinit var iconAppChipViewClass: Class<*>
     private lateinit var animatedFloatClass: Class<*>
     private lateinit var recentsViewClass: Class<*>
     private lateinit var fallbackRecentsViewClass: Class<*>
@@ -164,6 +168,9 @@ internal object StackedRecentsHook {
     private lateinit var taskIsBeingDismissedMethod: Method
     private lateinit var taskGetSnapshotViewsMethod: Method
     private lateinit var taskGetThumbnailBoundsMethod: Method
+    private lateinit var thumbnailUpdateTintAmountMethod: Method
+    private lateinit var thumbnailGetScrimViewMethod: Method
+    private lateinit var iconSetColorTintMethod: Method
     private lateinit var handleGetTaskViewSimulatorMethod: Method
     private lateinit var simGetFullScreenScaleMethod: Method
 
@@ -176,6 +183,10 @@ internal object StackedRecentsHook {
         pagedViewClass = findClass("com.android.launcher3.PagedView", classLoader)
         taskViewClass = findClass("com.android.quickstep.views.TaskView", classLoader)
         desktopTaskViewClass = findClass("com.android.quickstep.views.DesktopTaskView", classLoader)
+        taskThumbnailViewClass = findClass("com.android.quickstep.task.thumbnail.TaskThumbnailView", classLoader)
+        val taskThumbnailUiStateClass = findClass("com.android.quickstep.task.thumbnail.TaskThumbnailUiState", classLoader)
+        iconViewClass = findClass("com.android.quickstep.views.IconView", classLoader)
+        iconAppChipViewClass = findClass("com.android.quickstep.views.IconAppChipView", classLoader)
         animatedFloatClass = findClass("com.android.launcher3.anim.AnimatedFloat", classLoader)
         val taskViewUtilsClass = findClass("com.android.quickstep.TaskViewUtils", classLoader)
         val taskViewSimulatorClass = findClass("com.android.quickstep.util.TaskViewSimulator", classLoader)
@@ -279,6 +290,18 @@ internal object StackedRecentsHook {
             "getThumbnailBounds",
             Rect::class.java,
             Boolean::class.javaPrimitiveType!!
+        )
+        thumbnailUpdateTintAmountMethod = findMethod(
+            taskThumbnailViewClass,
+            "updateTintAmount",
+            Float::class.javaPrimitiveType!!
+        )
+        thumbnailGetScrimViewMethod = findMethod(taskThumbnailViewClass, "getScrimView")
+        iconSetColorTintMethod = findMethod(
+            iconViewClass,
+            "setIconColorTint",
+            Int::class.javaPrimitiveType!!,
+            Float::class.javaPrimitiveType!!
         )
         handleGetTaskViewSimulatorMethod = findMethod(remoteTargetHandleClass, "getTaskViewSimulator")
         simGetFullScreenScaleMethod = findMethod(taskViewSimulatorClass, "getFullScreenScale")
@@ -891,6 +914,48 @@ internal object StackedRecentsHook {
                 chain.proceed()
             }
         }
+
+        // 16. Preserve stacked depth dim & alpha when TaskThumbnailView.setState() calls resetViews()
+        //     (which resets scrimView.alpha=0 and snapshot.alpha=1) or IconView.setDrawable() replaces
+        //     the icon drawable during Recents entry — eliminating the bright->dark jump at gesture end.
+        HookUtils.install("TaskThumbnailView/IconView stack tint preservation") {
+            val thumbnailSetState = findMethod(
+                taskThumbnailViewClass,
+                "setState",
+                taskThumbnailUiStateClass,
+                Integer::class.javaObjectType
+            )
+            framework.intercept(thumbnailSetState) { chain ->
+                val result = chain.proceed()
+                val thumbnailView = chain.thisObject as? View ?: return@intercept result
+                val taskView = findOwningTaskView(thumbnailView) ?: return@intercept result
+                val state = cardTransforms[taskView]
+                if (state != null && state.applied) {
+                    if (state.dimTint > 0.001f) {
+                        thumbnailUpdateTintAmountMethod.invoke(thumbnailView, state.dimTint)
+                    }
+                    val targetAlpha = taskView.alpha
+                    if (abs(thumbnailView.alpha - targetAlpha) > 0.005f) {
+                        thumbnailView.alpha = targetAlpha
+                    }
+                }
+                result
+            }
+
+            val iconSetDrawable = findMethod(iconViewClass, "setDrawable", Drawable::class.java)
+            framework.intercept(iconSetDrawable) { chain ->
+                val result = chain.proceed()
+                if (chain.getArg(0) == null) return@intercept result
+                val iconView = chain.thisObject as? View ?: return@intercept result
+                if (iconAppChipViewClass.isInstance(iconView.parent)) return@intercept result
+                val taskView = findOwningTaskView(iconView) ?: return@intercept result
+                val state = cardTransforms[taskView]
+                if (state != null && state.applied && state.dimTint > 0.001f) {
+                    iconSetColorTintMethod.invoke(iconView, Color.BLACK, state.dimTint)
+                }
+                result
+            }
+        }
     }
 
     fun syncModeFromStore(recentsView: ViewGroup, mode: Int) {
@@ -1223,7 +1288,7 @@ internal object StackedRecentsHook {
 
             val offsetChanged = abs(newOffsetX - state.offsetX) > 0.05f || !state.applied
             val scaleChanged = abs(newScale - state.scale) > 0.0005f || !state.applied
-            val dimChanged = abs(newDim - state.dimTint) > 0.005f || !state.applied
+            val dimChanged = abs(newDim - state.dimTint) > 0.005f || !state.applied || hasScrimAlphaDrift(child, newDim)
             val alphaChanged = abs(newAlphaMult - state.alphaMultiplier) > 0.005f || !state.applied
             val shadowChanged = abs(newShadow - state.shadowElevation) > 0.1f || !state.applied
 
@@ -1422,7 +1487,7 @@ internal object StackedRecentsHook {
         }
 
         val scaleChanged = abs(newScale - state.scale) > 0.0005f
-        val dimChanged = abs(newDim - state.dimTint) > 0.005f
+        val dimChanged = abs(newDim - state.dimTint) > 0.005f || hasScrimAlphaDrift(child, newDim)
         val alphaChanged = abs(newAlphaMult - state.alphaMultiplier) > 0.005f
 
         state.offsetX = newOffsetX
@@ -1435,6 +1500,27 @@ internal object StackedRecentsHook {
         if (dimChanged) applyColorTintInternal(child, newDim)
         if (alphaChanged) applyAlphaMultiplier(child, state)
         applyHeaderClipIfChanged(child, state, newHeaderClipPx, blend, recentsView.resources.displayMetrics.density)
+    }
+
+    private fun findOwningTaskView(view: View): View? {
+        var cur = view.parent
+        while (cur is View) {
+            if (taskViewClass.isInstance(cur)) return cur
+            cur = cur.parent
+        }
+        return null
+    }
+
+    private fun hasScrimAlphaDrift(taskView: View, targetDim: Float): Boolean {
+        if (targetDim <= 0.005f) return false
+        val snapshots = runCatching { taskGetSnapshotViewsMethod.invoke(taskView) as? Array<*> }.getOrNull() ?: return false
+        for (item in snapshots) {
+            val v = item as? View ?: continue
+            if (!taskThumbnailViewClass.isInstance(v)) continue
+            val scrim = runCatching { thumbnailGetScrimViewMethod.invoke(v) as? View }.getOrNull() ?: continue
+            if (scrim.alpha + 0.005f < targetDim) return true
+        }
+        return false
     }
 
     private fun invokeApplyTranslationXInternal(child: View) {
