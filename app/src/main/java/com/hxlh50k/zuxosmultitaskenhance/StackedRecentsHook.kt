@@ -2,9 +2,12 @@ package com.hxlh50k.zuxosmultitaskenhance
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.PointF
 import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
@@ -19,6 +22,8 @@ import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.Consumer
 import kotlin.math.abs
 
 /**
@@ -43,6 +48,9 @@ internal object StackedRecentsHook {
         var awaitingReflowPreDraw: Boolean = false
         var reflowPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
         var reflowAnimator: ValueAnimator? = null
+        var launchAnimating: Boolean = false
+        var reloadDeferredDuringLaunch: Boolean = false
+        var launchResetRunnable: Runnable? = null
     }
 
     private class CardStackTransform {
@@ -52,7 +60,11 @@ internal object StackedRecentsHook {
         var dimTint: Float = 0f
         var alphaMultiplier: Float = 1f
         var baseAlpha: Float = 1f
+        var baseAlphaInitialized: Boolean = false
         var headerClipPx: Int = Int.MAX_VALUE
+        var appliedHeaderClipPx: Int = Int.MIN_VALUE
+        var appliedHeaderBlend: Float = -1f
+        var appliedTitleWidth: Int = -1
         var rightMetaAlpha: Float = 1f
         var shadowElevation: Float = 0f
         var baseElevation: Float = -1f
@@ -66,13 +78,21 @@ internal object StackedRecentsHook {
 
     private val viewControllers = WeakHashMap<ViewGroup, ViewStackController>()
     private val cardTransforms = WeakHashMap<View, CardStackTransform>()
+    private val launchSimPivots = WeakHashMap<Any, PointF>()
     private val applyingStackAlpha = ThreadLocal.withInitial { false }
+    private val applyingStackDim = ThreadLocal.withInitial { false }
     private val inStackApplyTx = ThreadLocal.withInitial { false }
+    private val deferringGestureEndView = ThreadLocal<ViewGroup?>()
+    private val deferredFinishRequested = ThreadLocal.withInitial { false }
+    private val deferredRemoteAction = ThreadLocal<Any?>()
     private val stackEase = PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f)
     private val clipRect = Rect()
+    private var cachedIconResId: Int = -1
 
     // Resolved reflection handles
     private lateinit var taskViewClass: Class<*>
+    private lateinit var desktopTaskViewClass: Class<*>
+    private lateinit var animatedFloatClass: Class<*>
     private lateinit var recentsViewClass: Class<*>
     private lateinit var fallbackRecentsViewClass: Class<*>
     private lateinit var pagedViewClass: Class<*>
@@ -85,6 +105,10 @@ internal object StackedRecentsHook {
     private lateinit var mIsRtlField: Field
     private lateinit var mPageSpacingField: Field
     private lateinit var mLastComputedTaskSizeField: Field
+    private lateinit var mMovingTaskViewField: Field
+    private lateinit var mUtilsField: Field
+    private lateinit var mCurrentGestureEndTargetField: Field
+    private lateinit var mRecentsAnimationControllerField: Field
     private lateinit var overviewShowHorizontalField: Field
     private lateinit var mDevicePropertiesField: Field
     private lateinit var isLandscapeField: Field
@@ -96,6 +120,14 @@ internal object StackedRecentsHook {
     private lateinit var taskTitleField: Field
     private lateinit var taskLockViewField: Field
     private lateinit var taskDismissButtonField: Field
+    private lateinit var simFullTaskSizeField: Field
+    private lateinit var simRecentsViewScaleField: Field
+    private lateinit var simRecentsViewScrollField: Field
+    private lateinit var simTaskSecondaryTranslationField: Field
+    private lateinit var simTaskGridTranslationXField: Field
+    private lateinit var simTaskGridTranslationYField: Field
+    private lateinit var animatedFloatValueField: Field
+    private lateinit var gestureEndTargetRecents: Any
 
     private lateinit var getDeviceProfileMethod: Method
     private lateinit var showAsGridMethod: Method
@@ -103,7 +135,19 @@ internal object StackedRecentsHook {
     private lateinit var isSplitSelectionActiveMethod: Method
     private lateinit var isPageScrollsInitializedMethod: Method
     private lateinit var getScrollForPageMethod: Method
+    private lateinit var getCurrentPageMethod: Method
     private lateinit var getNextPageMethod: Method
+    private lateinit var setCurrentPageMethod: Method
+    private lateinit var getRunningTaskViewMethod: Method
+    private lateinit var getRunningTaskExpectedIndexMethod: Method
+    private lateinit var setCurrentTaskMethod: Method
+    private lateinit var cleanupRemoteTargetsMethod: Method
+    private lateinit var finishRecentsAnimationMethod: Method
+    private lateinit var switchToScreenshotMethod: Method
+    private lateinit var runActionOnRemoteHandlesMethod: Method
+    private lateinit var reloadIfNeededMethod: Method
+    private lateinit var updateTaskSizeMethod: Method
+    private lateinit var pendingAnimAddListenerMethod: Method
     private lateinit var getPagedOrientationHandlerMethod: Method
     private lateinit var getPrimaryScrollMethod: Method
     private lateinit var resetOverviewModeMethod: Method
@@ -119,6 +163,9 @@ internal object StackedRecentsHook {
     private lateinit var taskGetPersistentTranslationXMethod: Method
     private lateinit var taskIsBeingDismissedMethod: Method
     private lateinit var taskGetSnapshotViewsMethod: Method
+    private lateinit var taskGetThumbnailBoundsMethod: Method
+    private lateinit var handleGetTaskViewSimulatorMethod: Method
+    private lateinit var simGetFullScreenScaleMethod: Method
 
     @Volatile
     private var hooksInitialized = false
@@ -128,6 +175,15 @@ internal object StackedRecentsHook {
         fallbackRecentsViewClass = findClass("com.android.quickstep.fallback.FallbackRecentsView", classLoader)
         pagedViewClass = findClass("com.android.launcher3.PagedView", classLoader)
         taskViewClass = findClass("com.android.quickstep.views.TaskView", classLoader)
+        desktopTaskViewClass = findClass("com.android.quickstep.views.DesktopTaskView", classLoader)
+        animatedFloatClass = findClass("com.android.launcher3.anim.AnimatedFloat", classLoader)
+        val taskViewUtilsClass = findClass("com.android.quickstep.TaskViewUtils", classLoader)
+        val taskViewSimulatorClass = findClass("com.android.quickstep.util.TaskViewSimulator", classLoader)
+        val remoteTargetHandleClass = findClass("com.android.quickstep.RemoteTargetGluer\$RemoteTargetHandle", classLoader)
+        val pendingAnimationClass = findClass("com.android.launcher3.anim.PendingAnimation", classLoader)
+        val groupedTaskInfoClass = findClass("com.android.wm.shell.shared.GroupedTaskInfo", classLoader)
+        val recentsViewUtilsClass = findClass("com.android.quickstep.views.RecentsViewUtils", classLoader)
+        val gestureEndTargetClass = findClass("com.android.quickstep.GestureState\$GestureEndTarget", classLoader)
         val modeOptionsClass = findClass("com.zui.quickstep.views.OverviewModeOptionsView", classLoader)
         val dismissUtilsClass = findClass("com.android.quickstep.views.RecentsDismissUtils", classLoader)
         val deviceProfileClass = findClass("com.android.launcher3.DeviceProfile", classLoader)
@@ -145,6 +201,10 @@ internal object StackedRecentsHook {
         mIsRtlField = findField(recentsViewClass, "mIsRtl")
         mPageSpacingField = findField(recentsViewClass, "mPageSpacing")
         mLastComputedTaskSizeField = findField(recentsViewClass, "mLastComputedTaskSize")
+        mMovingTaskViewField = findField(recentsViewClass, "mMovingTaskView")
+        mUtilsField = findField(recentsViewClass, "mUtils")
+        mCurrentGestureEndTargetField = findField(recentsViewClass, "mCurrentGestureEndTarget")
+        mRecentsAnimationControllerField = findField(recentsViewClass, "mRecentsAnimationController")
         overviewShowHorizontalField = findField(deviceProfileClass, "overviewShowHorizontal")
         mDevicePropertiesField = findField(deviceProfileClass, "mDeviceProperties")
         isLandscapeField = findField(devicePropertiesClass, "isLandscape")
@@ -156,6 +216,14 @@ internal object StackedRecentsHook {
         taskTitleField = findField(taskViewClass, "taskTitle")
         taskLockViewField = findField(taskViewClass, "taskLockView")
         taskDismissButtonField = findField(taskViewClass, "taskDismissButton")
+        simFullTaskSizeField = findField(taskViewSimulatorClass, "mFullTaskSize")
+        simRecentsViewScaleField = findField(taskViewSimulatorClass, "recentsViewScale")
+        simRecentsViewScrollField = findField(taskViewSimulatorClass, "recentsViewScroll")
+        simTaskSecondaryTranslationField = findField(taskViewSimulatorClass, "taskSecondaryTranslation")
+        simTaskGridTranslationXField = findField(taskViewSimulatorClass, "taskGridTranslationX")
+        simTaskGridTranslationYField = findField(taskViewSimulatorClass, "taskGridTranslationY")
+        animatedFloatValueField = findField(animatedFloatClass, "value")
+        gestureEndTargetRecents = findField(gestureEndTargetClass, "RECENTS").get(null)!!
 
         getDeviceProfileMethod = findMethod(activityContextClass, "getDeviceProfile")
         showAsGridMethod = findMethod(recentsViewClass, "showAsGrid")
@@ -163,7 +231,25 @@ internal object StackedRecentsHook {
         isSplitSelectionActiveMethod = findMethod(recentsViewClass, "isSplitSelectionActive")
         isPageScrollsInitializedMethod = findMethod(recentsViewClass, "isPageScrollsInitialized")
         getScrollForPageMethod = findMethod(pagedViewClass, "getScrollForPage", Int::class.javaPrimitiveType!!)
+        getCurrentPageMethod = findMethod(pagedViewClass, "getCurrentPage")
         getNextPageMethod = findMethod(pagedViewClass, "getNextPage")
+        setCurrentPageMethod = findMethod(pagedViewClass, "setCurrentPage", Int::class.javaPrimitiveType!!)
+        getRunningTaskViewMethod = findMethod(recentsViewClass, "getRunningTaskView")
+        getRunningTaskExpectedIndexMethod = findMethod(recentsViewUtilsClass, "getRunningTaskExpectedIndex", taskViewClass)
+        setCurrentTaskMethod = findMethod(recentsViewClass, "setCurrentTask", Int::class.javaPrimitiveType!!)
+        cleanupRemoteTargetsMethod = findMethod(recentsViewClass, "cleanupRemoteTargets")
+        finishRecentsAnimationMethod = findMethod(
+            recentsViewClass,
+            "finishRecentsAnimation",
+            Boolean::class.javaPrimitiveType!!,
+            Boolean::class.javaPrimitiveType!!,
+            Runnable::class.java
+        )
+        switchToScreenshotMethod = findMethod(recentsViewClass, "switchToScreenshot", Runnable::class.java)
+        runActionOnRemoteHandlesMethod = findMethod(recentsViewClass, "runActionOnRemoteHandles", Consumer::class.java)
+        reloadIfNeededMethod = findMethod(recentsViewClass, "reloadIfNeeded")
+        updateTaskSizeMethod = findMethod(recentsViewClass, "updateTaskSize")
+        pendingAnimAddListenerMethod = findMethod(pendingAnimationClass, "addListener", Animator.AnimatorListener::class.java)
         getPagedOrientationHandlerMethod = findMethod(recentsViewClass, "getPagedOrientationHandler")
         getPrimaryScrollMethod = findMethod(orientationHandlerClass, "getPrimaryScroll", View::class.java)
         resetOverviewModeMethod = findMethod(recentsViewClass, "resetOverviewMode", Boolean::class.javaPrimitiveType!!)
@@ -188,6 +274,14 @@ internal object StackedRecentsHook {
         taskGetPersistentTranslationXMethod = findMethod(taskViewClass, "getPersistentTranslationX")
         taskIsBeingDismissedMethod = findMethod(taskViewClass, "isBeingDismissed")
         taskGetSnapshotViewsMethod = findMethod(taskViewClass, "getSnapshotViews")
+        taskGetThumbnailBoundsMethod = findMethod(
+            taskViewClass,
+            "getThumbnailBounds",
+            Rect::class.java,
+            Boolean::class.javaPrimitiveType!!
+        )
+        handleGetTaskViewSimulatorMethod = findMethod(remoteTargetHandleClass, "getTaskViewSimulator")
+        simGetFullScreenScaleMethod = findMethod(taskViewSimulatorClass, "getFullScreenScale")
 
         hooksInitialized = true
 
@@ -497,13 +591,37 @@ internal object StackedRecentsHook {
                 val result = chain.proceed()
                 val view = chain.thisObject as? View ?: return@intercept result
                 val state = cardTransforms[view]
-                if (state != null && state.applied) {
+                if (state != null && state.applied && view.parent is ViewGroup) {
                     view.translationZ = state.translationZ
                     invokeApplyTranslationXInternal(view)
                     taskApplyScaleMethod.invoke(view)
-                    taskSetColorTintMethod.invoke(view, state.dimTint, Color.BLACK)
+                    applyColorTintInternal(view, state.dimTint)
                 }
                 result
+            }
+
+            val onRecycle = findMethod(taskViewClass, "onRecycle")
+            framework.intercept(onRecycle) { chain ->
+                val view = chain.thisObject as? View
+                if (view != null) {
+                    resetCardStateForRecycle(view)
+                }
+                chain.proceed()
+            }
+
+            framework.intercept(taskSetColorTintMethod) { chain ->
+                val view = chain.thisObject as? View ?: return@intercept chain.proceed()
+                if (applyingStackDim.get() == true) {
+                    return@intercept chain.proceed()
+                }
+                val state = cardTransforms[view]
+                if (state != null && state.applied && state.dimTint > 0.001f) {
+                    val incoming = chain.getArg(0) as? Float ?: 0f
+                    if (incoming < state.dimTint) {
+                        return@intercept chain.proceed(arrayOf<Any>(state.dimTint, Color.BLACK))
+                    }
+                }
+                chain.proceed()
             }
 
             val setAlphaMethod = findMethod(taskViewClass, "setAlpha", Float::class.javaPrimitiveType!!)
@@ -515,10 +633,262 @@ internal object StackedRecentsHook {
                 }
                 val state = transformFor(view)
                 state.baseAlpha = incoming
+                state.baseAlphaInitialized = true
                 if (!state.applied && state.alphaMultiplier == 1f) {
                     return@intercept chain.proceed()
                 }
                 chain.proceed(arrayOf(incoming * state.alphaMultiplier))
+            }
+        }
+
+        // 12. Align non-focused card launch animation with stacked visual bounds & remove raw parallax.
+        HookUtils.install("Stacked non-focused card launch animation") {
+            val initSims = findMethod(
+                taskViewUtilsClass,
+                "initTaskViewSimulatorsForRemoteTargetHandles",
+                List::class.java,
+                deviceProfileClass,
+                recentsViewClass,
+                taskViewClass,
+                pendingAnimationClass
+            )
+            framework.intercept(initSims) { chain ->
+                val result = chain.proceed()
+                val handles = chain.getArg(0) as? List<*> ?: return@intercept result
+                val rv = chain.getArg(2) as? ViewGroup ?: return@intercept result
+                val tv = chain.getArg(3) as? View ?: return@intercept result
+                val pendingAnim = chain.getArg(4)
+                if (
+                    isStackedModeSelected(rv) &&
+                    !(showAsGridMethod.invoke(rv) as Boolean) &&
+                    !desktopTaskViewClass.isInstance(tv)
+                ) {
+                    alignLaunchSimulatorsToStackedCard(handles, tv)
+                    if (pendingAnim != null) {
+                        beginLaunchReloadFreeze(rv, pendingAnim)
+                    }
+                }
+                result
+            }
+
+            val setPivotOverride = findMethod(taskViewSimulatorClass, "setPivotOverride", PointF::class.java)
+            framework.intercept(setPivotOverride) { chain ->
+                val sim = chain.thisObject
+                val incoming = chain.getArg(0) as? PointF
+                if (sim != null) {
+                    if (incoming == null) {
+                        launchSimPivots.remove(sim)
+                    } else {
+                        val exact = launchSimPivots.remove(sim)
+                        if (exact != null) {
+                            return@intercept chain.proceed(arrayOf(exact))
+                        }
+                    }
+                }
+                chain.proceed()
+            }
+
+            val createAdjacentLaunchAnim = findMethod(
+                recentsViewClass,
+                "createAdjacentPageAnimForTaskLaunch",
+                taskViewClass
+            )
+            framework.intercept(createAdjacentLaunchAnim) { chain ->
+                val orig = chain.proceed() as? AnimatorSet ?: return@intercept null
+                val rv = chain.thisObject as? ViewGroup ?: return@intercept orig
+                val tv = chain.getArg(0) as? View ?: return@intercept orig
+                if (!isStackedModeSelected(rv) || (showAsGridMethod.invoke(rv) as Boolean)) {
+                    return@intercept orig
+                }
+                val idx = rv.indexOfChild(tv)
+                val curPage = getCurrentPageMethod.invoke(rv) as Int
+                if (idx < 0 || idx == curPage) {
+                    return@intercept orig
+                }
+                // Strip AOSP raw TRANSLATION_X / SCALE parallax on TaskViews & running task handle
+                // so the front card never flies across the stacked deck during non-focused launch.
+                val clean = AnimatorSet()
+                for (childAnim in orig.childAnimations) {
+                    val target = (childAnim as? ObjectAnimator)?.target
+                    if (target != null && (taskViewClass.isInstance(target) || animatedFloatClass.isInstance(target))) {
+                        continue
+                    }
+                    clean.play(childAnim)
+                }
+                orig.listeners?.forEach { clean.addListener(it) }
+                clean
+            }
+        }
+
+        // 13. Eliminate entry-reorder flicker: place running task at front immediately in showCurrentTask
+        //     before async applyLoadPlan arrives (~70ms later).
+        HookUtils.install("RecentsView.showCurrentTask immediate front placement") {
+            val showCurrentTask = findMethod(
+                recentsViewClass,
+                "showCurrentTask",
+                groupedTaskInfoClass,
+                String::class.java
+            )
+            framework.intercept(showCurrentTask) { chain ->
+                val result = chain.proceed()
+                val rv = chain.thisObject as? ViewGroup ?: return@intercept result
+                if (isStackedModeSelected(rv) && !(showAsGridMethod.invoke(rv) as Boolean)) {
+                    ensureRunningTaskAtExpectedPosition(rv)
+                }
+                result
+            }
+        }
+
+        // 14. Eliminate LiveTile -> Snapshot transparent/black flicker at gesture end:
+        //     Wait for switchToScreenshot + postFrameDrawn before finishing recents animation.
+        HookUtils.install("RecentsView.onGestureAnimationEnd synchronized screenshot handoff") {
+            val onGestureEnd = findMethod(recentsViewClass, "onGestureAnimationEnd")
+            framework.intercept(onGestureEnd) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                val capturedController = rv?.let { mRecentsAnimationControllerField.get(it) }
+                val runningTv = rv?.let { getRunningTaskViewMethod.invoke(it) as? View }
+                val endTarget = rv?.let { mCurrentGestureEndTargetField.get(it) }
+                val shouldSyncHandoff = rv != null &&
+                    capturedController != null &&
+                    runningTv != null &&
+                    endTarget === gestureEndTargetRecents &&
+                    isStackedModeSelected(rv) &&
+                    !(showAsGridMethod.invoke(rv) as Boolean)
+
+                if (!shouldSyncHandoff) {
+                    return@intercept chain.proceed()
+                }
+
+                val prevView = deferringGestureEndView.get()
+                val prevFinish = deferredFinishRequested.get()
+                val prevAction = deferredRemoteAction.get()
+                deferringGestureEndView.set(rv)
+                deferredFinishRequested.set(false)
+                deferredRemoteAction.set(null)
+                val result = try {
+                    chain.proceed()
+                } finally {
+                    deferringGestureEndView.set(prevView)
+                }
+                val needFinish = deferredFinishRequested.get() == true
+                val remoteAction = deferredRemoteAction.get()
+                deferredFinishRequested.set(prevFinish)
+                deferredRemoteAction.set(prevAction)
+
+                val finished = AtomicBoolean(false)
+                val finishNow = Runnable {
+                    if (!finished.compareAndSet(false, true)) return@Runnable
+                    if (mRecentsAnimationControllerField.get(rv) === capturedController) {
+                        if (needFinish) {
+                            finishRecentsAnimationMethod.invoke(rv, false, false, null)
+                        } else {
+                            if (remoteAction != null) {
+                                runCatching { runActionOnRemoteHandlesMethod.invoke(rv, remoteAction) }
+                            }
+                            setCurrentTaskMethod.invoke(rv, -1)
+                            cleanupRemoteTargetsMethod.invoke(rv)
+                        }
+                    } else {
+                        setCurrentTaskMethod.invoke(rv, -1)
+                    }
+                }
+                runCatching {
+                    switchToScreenshotMethod.invoke(rv, finishNow)
+                    rv.postDelayed(finishNow, 250L)
+                }.onFailure {
+                    finishNow.run()
+                }
+                result
+            }
+
+            framework.intercept(setCurrentTaskMethod) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                val taskViewId = chain.getArg(0) as? Int
+                if (rv != null && taskViewId == -1 && deferringGestureEndView.get() === rv) {
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+
+            framework.intercept(cleanupRemoteTargetsMethod) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                if (rv != null && deferringGestureEndView.get() === rv) {
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+
+            framework.intercept(finishRecentsAnimationMethod) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                if (rv != null && deferringGestureEndView.get() === rv) {
+                    deferredFinishRequested.set(true)
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+
+            framework.intercept(runActionOnRemoteHandlesMethod) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                if (rv != null && deferringGestureEndView.get() === rv) {
+                    deferredRemoteAction.set(chain.getArg(0))
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+
+            framework.intercept(switchToScreenshotMethod) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                if (rv != null && deferringGestureEndView.get() === rv) {
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+        }
+
+        // 15. Freeze background task-list reload during the 336ms card launch animation so
+        //     onTaskMovedToFront never reorders the stacked deck behind the expanding app.
+        HookUtils.install("RecentsView launch reload freeze") {
+            val noteLaunched = findMethod(recentsViewClass, "noteCardLaunchedTaskIds", IntArray::class.java)
+            framework.intercept(noteLaunched) { chain ->
+                val result = chain.proceed()
+                val rv = chain.thisObject as? ViewGroup
+                if (rv != null && isStackedModeSelected(rv) && !(showAsGridMethod.invoke(rv) as Boolean)) {
+                    beginLaunchReloadFreeze(rv, null)
+                }
+                result
+            }
+
+            framework.intercept(reloadIfNeededMethod) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                val c = rv?.let { viewControllers[it] }
+                if (c != null && c.launchAnimating) {
+                    c.reloadDeferredDuringLaunch = true
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+
+            val doReload = findMethod(recentsViewClass, "doReloadIfNeeded")
+            framework.intercept(doReload) { chain ->
+                val rv = chain.thisObject as? ViewGroup
+                val c = rv?.let { viewControllers[it] }
+                if (c != null && c.launchAnimating) {
+                    c.reloadDeferredDuringLaunch = true
+                    return@intercept null
+                }
+                chain.proceed()
+            }
+
+            val resetMethod = findMethod(recentsViewClass, "reset")
+            framework.intercept(resetMethod) { chain ->
+                (chain.thisObject as? ViewGroup)?.let { endLaunchReloadFreeze(it, triggerDeferred = false) }
+                chain.proceed()
+            }
+
+            val onGestureStart = findMethod(recentsViewClass, "onGestureAnimationStart", groupedTaskInfoClass)
+            framework.intercept(onGestureStart) { chain ->
+                (chain.thisObject as? ViewGroup)?.let { endLaunchReloadFreeze(it, triggerDeferred = false) }
+                chain.proceed()
             }
         }
     }
@@ -824,8 +1194,9 @@ internal object StackedRecentsHook {
             val persistentTx = (taskGetPersistentTranslationXMethod.invoke(child) as Float)
 
             val state = transformFor(child)
-            if (!state.applied) {
+            if (!state.baseAlphaInitialized) {
                 state.baseAlpha = child.alpha
+                state.baseAlphaInitialized = true
             }
 
             // Exclude taskOffsetTranslationX from depth so ADJACENT_PAGE_HORIZONTAL_OFFSET smoothly
@@ -872,9 +1243,9 @@ internal object StackedRecentsHook {
             if (abs(child.translationZ - newZ) > 0.01f) child.translationZ = newZ
             if (offsetChanged) invokeApplyTranslationXInternal(child)
             if (scaleChanged) taskApplyScaleMethod.invoke(child)
-            if (dimChanged) taskSetColorTintMethod.invoke(child, newDim, Color.BLACK)
+            if (dimChanged) applyColorTintInternal(child, newDim)
             if (alphaChanged) applyAlphaMultiplier(child, state)
-            applyHeaderClip(child, newHeaderClipPx, effectiveBlend, density)
+            applyHeaderClipIfChanged(child, state, newHeaderClipPx, effectiveBlend, density)
             if (shadowChanged) applySnapshotShadow(child, state, newShadow)
 
             val beingDismissed = taskIsBeingDismissedMethod.invoke(child) as Boolean
@@ -1061,9 +1432,9 @@ internal object StackedRecentsHook {
         state.headerClipPx = newHeaderClipPx
 
         if (scaleChanged) taskApplyScaleMethod.invoke(child)
-        if (dimChanged) taskSetColorTintMethod.invoke(child, newDim, Color.BLACK)
+        if (dimChanged) applyColorTintInternal(child, newDim)
         if (alphaChanged) applyAlphaMultiplier(child, state)
-        applyHeaderClip(child, newHeaderClipPx, blend, recentsView.resources.displayMetrics.density)
+        applyHeaderClipIfChanged(child, state, newHeaderClipPx, blend, recentsView.resources.displayMetrics.density)
     }
 
     private fun invokeApplyTranslationXInternal(child: View) {
@@ -1074,6 +1445,140 @@ internal object StackedRecentsHook {
         } finally {
             inStackApplyTx.set(prev)
         }
+    }
+
+    private fun applyColorTintInternal(child: View, dimTint: Float) {
+        val prev = applyingStackDim.get() == true
+        applyingStackDim.set(true)
+        try {
+            taskSetColorTintMethod.invoke(child, dimTint, Color.BLACK)
+        } finally {
+            applyingStackDim.set(prev)
+        }
+    }
+
+    /**
+     * Maps each launch TaskViewSimulator directly from the tapped card's actual visual bounds
+     * in the stacked deck (including stacked offsetX and depth scale) to exact fullscreen [0, 0, W, H],
+     * eliminating the left-half-screen expansion and final fullscreen snap.
+     */
+    private fun alignLaunchSimulatorsToStackedCard(handles: List<*>, taskView: View) {
+        val thumbBounds = Rect()
+        taskGetThumbnailBoundsMethod.invoke(taskView, thumbBounds, true)
+        val wVis = thumbBounds.width().toFloat()
+        val hVis = thumbBounds.height().toFloat()
+        if (wVis <= 0f || hVis <= 0f) return
+
+        for (handle in handles) {
+            if (handle == null) continue
+            val sim = handleGetTaskViewSimulatorMethod.invoke(handle) ?: continue
+            val fullTaskSize = simFullTaskSizeField.get(sim) as? Rect ?: continue
+            val w0 = fullTaskSize.width().toFloat()
+            val h0 = fullTaskSize.height().toFloat()
+            if (w0 <= 0f || h0 <= 0f) continue
+
+            val fullScale = simGetFullScreenScaleMethod.invoke(sim) as Float
+            val s0 = (wVis / w0).coerceIn(0.3f, 1.5f)
+            if (fullScale <= s0 + 0.01f) continue
+
+            val px = thumbBounds.left * fullScale / (fullScale - s0)
+            val py = thumbBounds.top * fullScale / (fullScale - s0)
+            val dx = px * (1f - 1f / fullScale) - fullTaskSize.left
+            val dy = py * (1f - 1f / fullScale) - fullTaskSize.top
+
+            animatedFloatValueField.setFloat(simRecentsViewScrollField.get(sim), 0f)
+            animatedFloatValueField.setFloat(simTaskSecondaryTranslationField.get(sim), 0f)
+            animatedFloatValueField.setFloat(simTaskGridTranslationXField.get(sim), dx)
+            animatedFloatValueField.setFloat(simTaskGridTranslationYField.get(sim), dy)
+            animatedFloatValueField.setFloat(simRecentsViewScaleField.get(sim), s0)
+            launchSimPivots[sim] = PointF(px, py)
+        }
+    }
+
+    private fun beginLaunchReloadFreeze(recentsView: ViewGroup, pendingAnimation: Any?) {
+        val controller = controllerFor(recentsView)
+        controller.launchAnimating = true
+        controller.launchResetRunnable?.let { recentsView.removeCallbacks(it) }
+        val timeout = Runnable { endLaunchReloadFreeze(recentsView, triggerDeferred = true) }
+        controller.launchResetRunnable = timeout
+        recentsView.postDelayed(timeout, 600L)
+
+        if (pendingAnimation != null) {
+            runCatching {
+                pendingAnimAddListenerMethod.invoke(
+                    pendingAnimation,
+                    object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            endLaunchReloadFreeze(recentsView, triggerDeferred = false)
+                        }
+
+                        override fun onAnimationCancel(animation: Animator) {
+                            endLaunchReloadFreeze(recentsView, triggerDeferred = true)
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private fun endLaunchReloadFreeze(recentsView: ViewGroup, triggerDeferred: Boolean) {
+        val controller = viewControllers[recentsView] ?: return
+        controller.launchResetRunnable?.let { recentsView.removeCallbacks(it) }
+        controller.launchResetRunnable = null
+        val hadDeferred = controller.reloadDeferredDuringLaunch
+        controller.launchAnimating = false
+        controller.reloadDeferredDuringLaunch = false
+        if (triggerDeferred && hadDeferred && mOverviewStateEnabledField.getBoolean(recentsView)) {
+            runCatching { reloadIfNeededMethod.invoke(recentsView) }
+        }
+    }
+
+    private fun ensureRunningTaskAtExpectedPosition(recentsView: ViewGroup) {
+        val runningTv = getRunningTaskViewMethod.invoke(recentsView) as? View ?: return
+        val curIdx = recentsView.indexOfChild(runningTv)
+        if (curIdx < 0) return
+        val utils = mUtilsField.get(recentsView) ?: return
+        val expectedIdx = getRunningTaskExpectedIndexMethod.invoke(utils, runningTv) as Int
+        if (expectedIdx < 0 || expectedIdx >= recentsView.childCount || expectedIdx == curIdx) return
+
+        mMovingTaskViewField.set(recentsView, runningTv)
+        try {
+            recentsView.removeView(runningTv)
+        } finally {
+            mMovingTaskViewField.set(recentsView, null)
+        }
+        recentsView.addView(runningTv, expectedIdx)
+        setCurrentPageMethod.invoke(recentsView, expectedIdx)
+        val mw = recentsView.measuredWidth
+        val mh = recentsView.measuredHeight
+        if (mw > 0 && mh > 0) {
+            recentsView.measure(
+                View.MeasureSpec.makeMeasureSpec(mw, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(mh, View.MeasureSpec.EXACTLY)
+            )
+            recentsView.layout(recentsView.left, recentsView.top, recentsView.right, recentsView.bottom)
+        }
+        updateTaskSizeMethod.invoke(recentsView)
+        if (isPageScrollsInitializedMethod.invoke(recentsView) as Boolean) {
+            updateCurrentPageScrollMethod.invoke(recentsView)
+        }
+        applyStackLayout(recentsView)
+    }
+
+    private fun resetCardStateForRecycle(taskView: View) {
+        val state = cardTransforms.remove(taskView) ?: return
+        val density = taskView.resources.displayMetrics.density
+        state.applied = false
+        state.offsetX = 0f
+        state.scale = 1f
+        state.translationZ = 0f
+        state.dimTint = 0f
+        state.alphaMultiplier = 1f
+        state.reflowDepthOffset = 0f
+        state.reflowInitialDelta = 0f
+        taskView.translationZ = 0f
+        applyHeaderClip(taskView, Int.MAX_VALUE, 0f, density)
+        restoreSnapshotShadow(taskView, state)
     }
 
     private fun clearStackOnAllTasks(recentsView: ViewGroup, restorePivots: Boolean) {
@@ -1100,6 +1605,9 @@ internal object StackedRecentsHook {
             state.dimTint = 0f
             state.alphaMultiplier = 1f
             state.headerClipPx = Int.MAX_VALUE
+            state.appliedHeaderClipPx = Int.MIN_VALUE
+            state.appliedHeaderBlend = -1f
+            state.appliedTitleWidth = -1
             state.rightMetaAlpha = 1f
             state.shadowElevation = 0f
             state.reflowDepthOffset = 0f
@@ -1109,7 +1617,7 @@ internal object StackedRecentsHook {
             child.translationZ = 0f
             invokeApplyTranslationXInternal(child)
             taskApplyScaleMethod.invoke(child)
-            taskSetColorTintMethod.invoke(child, 0f, Color.BLACK)
+            applyColorTintInternal(child, 0f)
             applyAlphaMultiplier(child, state)
             applyHeaderClip(child, Int.MAX_VALUE, 0f, density)
             restoreSnapshotShadow(child, state)
@@ -1156,6 +1664,27 @@ internal object StackedRecentsHook {
         runCatching { setChildrenDrawingOrderEnabledMethod.invoke(recentsView, enabled) }
     }
 
+    private fun applyHeaderClipIfChanged(
+        taskView: View,
+        state: CardStackTransform,
+        stripPx: Int,
+        blend: Float,
+        density: Float
+    ) {
+        val titleWidth = (taskTitleField.get(taskView) as? View)?.width ?: -1
+        if (
+            state.appliedHeaderClipPx == stripPx &&
+            abs(state.appliedHeaderBlend - blend) <= 0.005f &&
+            state.appliedTitleWidth == titleWidth
+        ) {
+            return
+        }
+        state.appliedHeaderClipPx = stripPx
+        state.appliedHeaderBlend = blend
+        state.appliedTitleWidth = titleWidth
+        applyHeaderClip(taskView, stripPx, blend, density)
+    }
+
     /**
      * Clips older card's header views cleanly at the edge of the newer card drawn on top of it,
      * and smoothly fades right-edge lock/close icons whenever the newer card's edge reaches them.
@@ -1165,7 +1694,7 @@ internal object StackedRecentsHook {
         val title = taskTitleField.get(taskView) as? View
         if (title != null) {
             if (stripPx == Int.MAX_VALUE) {
-                if (title.clipBounds != null) title.clipBounds = null
+                if (title.getClipBounds(clipRect)) title.clipBounds = null
             } else {
                 val clipRight = (stripPx - title.left - margin).coerceAtLeast(0)
                 clipRect.set(0, -margin, clipRight, title.height + margin)
@@ -1173,12 +1702,15 @@ internal object StackedRecentsHook {
             }
         }
 
-        val iconId = taskView.resources.getIdentifier("icon", "id", taskView.context.packageName)
+        if (cachedIconResId < 0) {
+            cachedIconResId = taskView.resources.getIdentifier("icon", "id", taskView.context.packageName)
+        }
+        val iconId = cachedIconResId
         if (iconId != 0) {
             val icon = taskView.findViewById<View>(iconId)
             if (icon != null) {
                 if (stripPx == Int.MAX_VALUE || stripPx >= icon.right + margin) {
-                    if (icon.clipBounds != null) icon.clipBounds = null
+                    if (icon.getClipBounds(clipRect)) icon.clipBounds = null
                 } else {
                     val clipRight = (stripPx - icon.left).coerceAtLeast(0)
                     clipRect.set(0, -margin, clipRight, icon.height + margin)
